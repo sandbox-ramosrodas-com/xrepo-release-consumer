@@ -2,11 +2,24 @@ name: bump-from-a
 
 # Woken up by repo A (workflow_dispatch via the SENDER app) or by the hourly fallback cron.
 # The dispatch is only a signal: this workflow always re-reads A's latest release itself.
+#
+# Manual ROLLBACK: run it by hand with rollback_to=X.Y.Z (an older, existing A release).
+# The bot opens rollback/repo-a-vX.Y.Z, which also creates upstream/repo-a.hold. Rollback PRs are
+# never merged automatically (a person must approve), and while the hold file exists the normal
+# bump is paused. Delete the hold through a reviewed PR to resume automatic bumps.
 on:
   workflow_dispatch:
     inputs:
       source_run:
         description: "URL of the repo A run that sent the signal (informational only)"
+        required: false
+        default: ""
+      rollback_to:
+        description: "ROLLBACK ONLY: older repo A release to pin (X.Y.Z). Leave empty for the normal bump."
+        required: false
+        default: ""
+      rollback_reason:
+        description: "ROLLBACK ONLY: short reason (letters, digits, spaces and . , : _ ( ) -)"
         required: false
         default: ""
   schedule:
@@ -22,17 +35,34 @@ concurrency:
 env:
   SOURCE_REPO: sandbox-ramosrodas-com/xrepo-release-source
   VERSION_FILE: upstream/repo-a.version
+  HOLD_FILE: upstream/repo-a.hold
 
 jobs:
   bump:
     runs-on: ubuntu-latest
     steps:
-      - name: Log signal origin
+      - name: Log signal origin and mode
+        id: mode
         env:
           SOURCE_RUN: ${{ inputs.source_run }}
+          ROLLBACK_TO: ${{ inputs.rollback_to }}
+          REASON: ${{ inputs.rollback_reason }}
           EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
+          if [[ -n "${ROLLBACK_TO:-}" ]]; then
+            [[ "$EVENT" == workflow_dispatch ]] || { echo "::error::rollback only via manual dispatch"; exit 1; }
+            # The sender app may dispatch this workflow too; rollbacks must be requested by a person.
+            [[ "$ACTOR" != *"[bot]" ]] || { echo "::error::rollback must be requested by a person, not $ACTOR"; exit 1; }
+            [[ "$ROLLBACK_TO" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::rollback_to must be X.Y.Z"; exit 1; }
+            reason_re='^[A-Za-z0-9 .,:_()-]{0,200}$'
+            [[ "${REASON:-}" =~ $reason_re ]] || { echo "::error::rollback_reason has unsupported characters or is too long"; exit 1; }
+            echo "mode=rollback" >> "$GITHUB_OUTPUT"
+            echo "ROLLBACK to $ROLLBACK_TO requested by $ACTOR${REASON:+ (reason: $REASON)}"
+            exit 0
+          fi
+          echo "mode=bump" >> "$GITHUB_OUTPUT"
           if [[ -n "${SOURCE_RUN:-}" ]]; then
             if [[ "$SOURCE_RUN" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+$ ]]; then
               echo "Triggered by $EVENT from $SOURCE_RUN"
@@ -59,15 +89,22 @@ jobs:
           token: ${{ steps.app.outputs.token }}
           fetch-depth: 0
 
-      - name: Resolve and verify A's latest release
+      - name: Resolve and verify the target release
         id: latest
         env:
           GH_TOKEN: ${{ github.token }} # repo A is public; read-only is enough
+          MODE: ${{ steps.mode.outputs.mode }}
+          ROLLBACK_TO: ${{ inputs.rollback_to }}
         run: |
           set -euo pipefail
-          tag="$(gh release view -R "$SOURCE_REPO" --json tagName -q .tagName)"
+          if [[ "$MODE" == rollback ]]; then
+            tag="v$ROLLBACK_TO"
+            gh release view "$tag" -R "$SOURCE_REPO" >/dev/null 2>&1 || { echo "::error::release $tag not found in $SOURCE_REPO"; exit 1; }
+          else
+            tag="$(gh release view -R "$SOURCE_REPO" --json tagName -q .tagName)"
+          fi
           if ! [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::unexpected latest tag '$tag'"; exit 1
+            echo "::error::unexpected tag '$tag'"; exit 1
           fi
           version="${BASH_REMATCH[1]}"
           work="$(mktemp -d)"
@@ -79,18 +116,30 @@ jobs:
             echo "::error::tarball VERSION '$inside' != tag version '$version'"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Latest A release: $version (checksum verified)"
+          echo "Target A release ($MODE): $version (checksum verified)"
 
       - name: Compare with current pin
         id: cmp
         env:
           NEW: ${{ steps.latest.outputs.version }}
+          MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
           current="$(tr -d '[:space:]' < "$VERSION_FILE")"
           echo "current=$current" >> "$GITHUB_OUTPUT"
           highest="$(printf '%s\n%s\n' "$current" "$NEW" | sort -V | tail -n1)"
-          if [[ "$NEW" == "$current" || "$highest" != "$NEW" ]]; then
+          if [[ "$MODE" == rollback ]]; then
+            if [[ "$NEW" == "$current" || "$highest" == "$NEW" ]]; then
+              echo "::error::rollback_to $NEW must be OLDER than the current pin $current"; exit 1
+            fi
+            echo "Rollback needed: $current -> $NEW"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -f "$HOLD_FILE" ]]; then
+            echo "On hold ($(grep -m1 '^held_version=' "$HOLD_FILE" || true)): not bumping. Delete $HOLD_FILE through a reviewed PR to resume."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$NEW" == "$current" || "$highest" != "$NEW" ]]; then
             echo "Already up to date ($current >= $NEW)"
             echo "needed=false" >> "$GITHUB_OUTPUT"
           else
@@ -98,25 +147,30 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Open bump PR with auto-merge
+      - name: Open bump or rollback PR
         if: steps.cmp.outputs.needed == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           NEW: ${{ steps.latest.outputs.version }}
           CURRENT: ${{ steps.cmp.outputs.current }}
+          MODE: ${{ steps.mode.outputs.mode }}
+          REASON: ${{ inputs.rollback_reason }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SLUG: ${{ steps.app.outputs.app-slug }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          branch="bump/repo-a-v$NEW"
+          branch="$MODE/repo-a-v$NEW"
+          if [[ "$MODE" == rollback ]]; then supersede='^(bump|rollback)/repo-a-v'; else supersede='^bump/repo-a-v'; fi
 
-          # 1. Close superseded bump PRs FIRST. Each one is then either closed (can no longer
+          # 1. Close superseded PRs FIRST (a rollback supersedes pending bumps and older rollbacks). Each one is then either closed (can no longer
           #    merge) or already merged (and included in the main we fetch next), so the
           #    branch built below can't be left conflicting by an older PR merging later.
           gh pr list -R "$REPO" --state open --json number,headRefName \
-            -q ".[] | select(.headRefName | startswith(\"bump/repo-a-v\")) | select(.headRefName != \"$branch\") | .number" |
+            -q ".[] | select(.headRefName | test(\"$supersede\")) | select(.headRefName != \"$branch\") | .number" |
           while read -r old; do
-            gh pr close "$old" -R "$REPO" --delete-branch --comment "Superseded by repo-a $NEW." \
+            gh pr close "$old" -R "$REPO" --delete-branch --comment "Superseded by $MODE to repo-a $NEW." \
               || echo "PR #$old could not be closed (most likely it just merged); continuing"
           done
 
@@ -141,19 +195,47 @@ jobs:
             git switch -C "$branch" origin/main
             echo "$NEW" > "$VERSION_FILE"
             git add "$VERSION_FILE"
-            git commit -m "chore: bump repo-a $base -> $NEW"
-            git push --force origin "$branch" # only the updater app may push bump/** (ruleset)
+            if [[ "$MODE" == rollback ]]; then
+              {
+                echo "# Written by a manual rollback. While this file exists the bot does NOT bump repo-a."
+                echo "# Delete it through a reviewed PR to resume automatic bumps."
+                echo "held_version=$NEW"
+                echo "previous_version=$base"
+                echo "requested_by=$ACTOR"
+                echo "reason=${REASON:-none given}"
+                echo "run=$RUN_URL"
+              } > "$HOLD_FILE"
+              git add "$HOLD_FILE"
+              git commit -m "rollback: repo-a $base -> $NEW (hold)"
+            else
+              git commit -m "chore: bump repo-a $base -> $NEW"
+            fi
+            git push --force origin "$branch" # only the updater app may push bump/** and rollback/** (ruleset)
           fi
 
           # 3. Open the PR (if needed).
           pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
           if [[ -z "$pr" ]]; then
-            gh pr create -R "$REPO" --base main --head "$branch" \
-              --title "chore: bump repo-a to $NEW" \
-              --body "Automated bump of \`$VERSION_FILE\` from \`$CURRENT\` to \`$NEW\` (release https://github.com/$SOURCE_REPO/releases/tag/v$NEW). Merges automatically once \`validate\` passes."
+            if [[ "$MODE" == rollback ]]; then
+              title="rollback: repo-a $CURRENT -> $NEW (needs approval)"
+              body="Manual **rollback** of \`$VERSION_FILE\` from \`$CURRENT\` to \`$NEW\` (release https://github.com/$SOURCE_REPO/releases/tag/v$NEW), requested by $ACTOR. Reason: ${REASON:-none given}.
+
+          - **Not merged automatically**: a person must approve and merge it.
+          - It also creates \`$HOLD_FILE\`, which pauses automatic bumps. Delete that file through a reviewed PR to resume.
+
+          Run: $RUN_URL"
+            else
+              title="chore: bump repo-a to $NEW"
+              body="Automated bump of \`$VERSION_FILE\` from \`$CURRENT\` to \`$NEW\` (release https://github.com/$SOURCE_REPO/releases/tag/v$NEW). Merged by the updater app once \`guard\` and \`lint\` pass."
+            fi
+            gh pr create -R "$REPO" --base main --head "$branch" --title "$title" --body "$body"
             pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
           fi
 
-          # No GitHub auto-merge: it would wait for the approval the app is exempt from.
-          # bot-merge.yml merges the PR as the app once the required checks pass.
-          echo "PR #$pr open; bot-merge.yml merges it once 'guard' and 'lint' pass."
+          if [[ "$MODE" == rollback ]]; then
+            echo "Rollback PR #$pr open; it needs a human approval (bot-merge never merges rollbacks)."
+          else
+            # No GitHub auto-merge: it would wait for the approval the app is exempt from.
+            # bot-merge.yml merges the PR as the app once the required checks pass.
+            echo "PR #$pr open; bot-merge.yml merges it once 'guard' and 'lint' pass."
+          fi

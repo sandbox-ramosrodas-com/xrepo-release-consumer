@@ -65,37 +65,58 @@ jobs:
           UPDATER_SLUG: ${{ vars.UPDATER_APP_SLUG }}
           SOURCE_REPO: sandbox-ramosrodas-com/xrepo-release-source
           VERSION_FILE: upstream/repo-a.version
+          HOLD_FILE: upstream/repo-a.hold
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
           [[ -n "$UPDATER_SLUG" ]] || fail "repo variable UPDATER_APP_SLUG is not set"
           bot="${UPDATER_SLUG}[bot]"
 
-          files="$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')"
-          touches_version=false
-          grep -qxF "$VERSION_FILE" <<<"$files" && touches_version=true
+          # "<status> <path>" per changed file (status: added/modified/removed/renamed/...)
+          changes="$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[] | "\(.status) \(.filename)"')"
+          files="$(awk '{print $2}' <<<"$changes" | sort)"
+          change_of() { awk -v f="$1" '$2 == f {print $1}' <<<"$changes"; }
+          base_has_hold=false
+          gh api "repos/$REPO/contents/$HOLD_FILE?ref=$BASE_REF" >/dev/null 2>&1 && base_has_hold=true
 
           if [[ "$AUTHOR" != "$bot" ]]; then
             # Regular PR: allowed, as long as it stays off the automation's path.
-            [[ "$touches_version" == false ]] || fail "only $bot may change $VERSION_FILE"
-            [[ "$HEAD_REF" != bump/* ]] || fail "bump/* branches are reserved for $bot"
+            [[ -z "$(change_of "$VERSION_FILE")" ]] || fail "only $bot may change $VERSION_FILE (for a rollback, run bump-from-a with rollback_to)"
+            hold_change="$(change_of "$HOLD_FILE")"
+            [[ -z "$hold_change" || "$hold_change" == removed ]] || fail "people may only DELETE $HOLD_FILE (to resume bumps); it is written by rollbacks"
+            [[ "$HEAD_REF" != bump/* && "$HEAD_REF" != rollback/* ]] || fail "bump/* and rollback/* branches are reserved for $bot"
+            [[ "$hold_change" == removed ]] && echo "Removes the hold: automatic bumps resume after merge (needs code-owner review)"
             echo "Regular PR by $AUTHOR: guard OK - the normal review rules apply"
             exit 0
           fi
 
-          # Updater app PR: must be a valid, verified version bump and nothing else.
+          # Updater app PR: a verified bump, or a verified manual rollback - nothing else.
           [[ "$HEAD_REPO" == "$REPO" ]] || fail "bot PR must come from this repo"
-          [[ "$HEAD_REF" =~ ^bump/repo-a-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || fail "branch '$HEAD_REF' is not bump/repo-a-vX.Y.Z"
+          if [[ "$HEAD_REF" =~ ^bump/repo-a-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            mode=bump
+          elif [[ "$HEAD_REF" =~ ^rollback/repo-a-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            mode=rollback
+          else
+            fail "branch '$HEAD_REF' is not bump/repo-a-vX.Y.Z or rollback/repo-a-vX.Y.Z"
+          fi
           branch_version="${BASH_REMATCH[1]}"
-          [[ "$files" == "$VERSION_FILE" ]] || fail "bot PR may change only $VERSION_FILE, got: $(echo "$files" | tr '\n' ' ')"
 
           new="$(tr -d '[:space:]' < "$VERSION_FILE")"
           [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$new' is not semver"
           [[ "$new" == "$branch_version" ]] || fail "file says $new but branch says $branch_version"
-
           old="$(gh api "repos/$REPO/contents/$VERSION_FILE?ref=$BASE_REF" --jq .content | base64 -d | tr -d '[:space:]')"
           highest="$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n1)"
-          [[ "$new" != "$old" && "$highest" == "$new" ]] || fail "$new is not newer than $old on $BASE_REF"
+
+          if [[ "$mode" == bump ]]; then
+            [[ "$files" == "$VERSION_FILE" ]] || fail "bump PR may change only $VERSION_FILE, got: $(echo $files)"
+            [[ "$base_has_hold" == false ]] || fail "repo-a is on hold ($HOLD_FILE exists on $BASE_REF); automatic bumps are paused"
+            [[ "$new" != "$old" && "$highest" == "$new" ]] || fail "$new is not newer than $old on $BASE_REF"
+          else
+            expected="$(printf '%s\n%s\n' "$HOLD_FILE" "$VERSION_FILE" | sort)"
+            [[ "$files" == "$expected" ]] || fail "rollback PR must change exactly $VERSION_FILE and $HOLD_FILE, got: $(echo $files)"
+            [[ "$new" != "$old" && "$highest" == "$old" ]] || fail "rollback $new is not older than $old on $BASE_REF"
+            grep -qx "held_version=$new" "$HOLD_FILE" || fail "$HOLD_FILE must contain held_version=$new"
+          fi
 
           work="$(mktemp -d)"
           gh release download "v$new" -R "$SOURCE_REPO" -D "$work" \
@@ -104,4 +125,5 @@ jobs:
           inside="$(tar -xzOf "$work/repo-a-$new.tar.gz" VERSION | tr -d '[:space:]')"
           [[ "$inside" == "$new" ]] || fail "tarball VERSION '$inside' != $new"
 
-          echo "Bot bump OK: $old -> $new, verified against $SOURCE_REPO release v$new"
+          echo "Bot $mode OK: $old -> $new, verified against $SOURCE_REPO release v$new"
+          [[ "$mode" == bump ]] || echo "Rollback PRs are never merged automatically: a person must approve and merge."
