@@ -110,9 +110,18 @@ jobs:
           set -euo pipefail
           branch="bump/repo-a-v$NEW"
 
-          # (Re)build the branch unless it already sits on top of the current main.
-          # This heals the race where an older bump PR merged after this branch was cut
-          # (the branch would conflict and auto-merge would wait forever).
+          # 1. Close superseded bump PRs FIRST. Each one is then either closed (can no longer
+          #    merge) or already merged (and included in the main we fetch next), so the
+          #    branch built below can't be left conflicting by an older PR merging later.
+          gh pr list -R "$REPO" --state open --json number,headRefName \
+            -q ".[] | select(.headRefName | startswith(\"bump/repo-a-v\")) | select(.headRefName != \"$branch\") | .number" |
+          while read -r old; do
+            gh pr close "$old" -R "$REPO" --delete-branch --comment "Superseded by repo-a $NEW." \
+              || echo "PR #$old could not be closed (most likely it just merged); continuing"
+          done
+
+          # 2. (Re)build the branch unless it already sits on top of the current main.
+          #    This also heals a branch cut before an older bump merged.
           git fetch -q origin main
           rebuild=true
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
@@ -136,6 +145,7 @@ jobs:
             git push --force origin "$branch" # only the updater app may push bump/** (ruleset)
           fi
 
+          # 3. Open the PR (if needed) and enable auto-merge.
           pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
           if [[ -z "$pr" ]]; then
             gh pr create -R "$REPO" --base main --head "$branch" \
@@ -143,13 +153,6 @@ jobs:
               --body "Automated bump of \`$VERSION_FILE\` from \`$CURRENT\` to \`$NEW\` (release https://github.com/$SOURCE_REPO/releases/tag/v$NEW). Merges automatically once \`validate\` passes."
             pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
           fi
-
-          # Close superseded bump PRs (older versions).
-          gh pr list -R "$REPO" --state open --json number,headRefName \
-            -q ".[] | select(.headRefName | startswith(\"bump/repo-a-v\")) | select(.headRefName != \"$branch\") | .number" |
-          while read -r old; do
-            gh pr close "$old" -R "$REPO" --delete-branch --comment "Superseded by #$pr ($NEW)."
-          done
 
           gh pr merge "$pr" -R "$REPO" --auto --squash
           echo "PR #$pr: auto-merge enabled; GitHub merges it when 'validate' passes."
