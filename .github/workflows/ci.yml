@@ -33,6 +33,18 @@ jobs:
             echo "::error::trailing whitespace"; exit 1
           fi
           echo ok
+      - name: Compatible with the pinned repo-a version
+        run: |
+          set -euo pipefail
+          supported="$(sed -n 's/^supported_major=\([0-9][0-9]*\)$/\1/p' src/compat.txt)"
+          [[ -n "$supported" ]] || { echo "::error::src/compat.txt has no supported_major=N line"; exit 1; }
+          version="$(tr -d '[:space:]' < upstream/repo-a.version)"
+          major="${version%%.*}"
+          if (( major > supported )); then
+            echo "::error::repo-a $version is major $major, but src/compat.txt supports up to major $supported"
+            exit 1
+          fi
+          echo "repo-a $version is compatible (supported_major=$supported)"
 
   guard:
     runs-on: ubuntu-latest

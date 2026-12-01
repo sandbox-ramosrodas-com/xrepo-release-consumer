@@ -1,15 +1,18 @@
 # xrepo-release-consumer (repo B)
 
-Demo consumer repo. `upstream/repo-a.version` pins the version of repo A in use.
+Demo consumer repo that works like a busy repo: regular changes go through normal PRs, and one
+automation (the updater GitHub App) keeps `upstream/repo-a.version` in sync with repo A's releases.
 
-- `bump-from-a.yml`: woken by repo A (or hourly cron). Reads A's **latest release itself**, verifies
-  its checksum, and if it is newer opens PR `bump/repo-a-vX.Y.Z` as the **updater app** with
-  auto-merge (squash) enabled. Older bump PRs are closed.
-- `ci.yml` → required check `validate`: passes only for PRs authored by the updater bot, from a
-  `bump/` branch, changing only the version file, to a newer version that matches a verified A release.
+- `src/`: regular team content. Change it through a PR. It needs `guard` + `lint` and 1 approval.
+- `bump-from-a.yml`: woken by repo A (or an hourly cron). It reads A's **latest release itself**, verifies its
+  checksum, closes superseded bump PRs, and opens `bump/repo-a-vX.Y.Z` as the updater app.
+- `ci.yml`: required checks for every PR:
+  - `lint`: regular CI.
+  - `guard`: regular PRs pass unless they touch the version file. Bot PRs must be a verified bump and nothing else.
+- `bot-merge.yml`: after `ci` passes on a bot PR, it merges it **as the app**. The app is the only actor
+  exempt from the approval rule, and the bypass applies only to its explicit merge.
 
-`main` is protected by rulesets (no bypass for anyone): PR required, `validate` required (pinned to
-GitHub Actions), no force-push/deletion. `bump/**` branches can only be created or updated by the
-updater app.
+Rulesets: `main-checks` (no bypass), `main-review` (updater app may skip approval, PR-only), and
+`bump-branches` (only the app may create or update `bump/**`). `CODEOWNERS` covers `.github/` and the version file.
 
-Needs: repo variables `UPDATER_APP_ID`, `UPDATER_APP_SLUG`, secret `UPDATER_APP_PRIVATE_KEY`.
+Needs: repo variables `UPDATER_APP_ID`, `UPDATER_APP_SLUG`, `UPDATER_APP_CLIENT_ID`, and the secret `UPDATER_APP_PRIVATE_KEY`.

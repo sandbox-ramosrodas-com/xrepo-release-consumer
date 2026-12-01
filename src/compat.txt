@@ -1,0 +1,3 @@
+# Highest major version of repo-a this app supports. Raise it (via a reviewed PR)
+# once the app is ready for the next major release.
+supported_major=1
