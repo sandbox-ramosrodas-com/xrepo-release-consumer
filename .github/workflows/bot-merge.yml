@@ -1,0 +1,68 @@
+name: bot-merge
+
+# GitHub's auto-merge waits for every requirement, including the approval the updater app is
+# exempt from (ruleset "main-review" bypass). Bypass applies only when the exempt actor merges
+# explicitly, so once "ci" passes on a bot bump PR, the updater app merges it itself.
+# The checks ruleset ("main-checks") has NO bypass, so a merge without green checks still fails.
+#
+# workflow_run runs the default-branch copy of this file with access to secrets. It never
+# checks out or executes PR code - it only reads PR metadata through the API.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bot-merge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'bump/repo-a-v') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint updater token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Merge the bot PR that ci just verified
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          pr_json="$(gh pr list -R "$REPO" --head "$HEAD_BRANCH" --state open \
+            --json number,author,headRefOid,baseRefName -q '.[0] // empty')"
+          [[ -n "$pr_json" ]] || { echo "No open PR for $HEAD_BRANCH (already merged or closed)"; exit 0; }
+          pr="$(jq -r .number <<<"$pr_json")"
+          author="$(jq -r .author.login <<<"$pr_json")"
+          head="$(jq -r .headRefOid <<<"$pr_json")"
+          base="$(jq -r .baseRefName <<<"$pr_json")"
+
+          # gh shows app authors as "app/<slug>"
+          [[ "$author" == "app/$SLUG" || "$author" == "${SLUG}[bot]" ]] || { echo "::error::PR #$pr author $author is not the updater app"; exit 1; }
+          [[ "$base" == main ]] || { echo "::error::PR #$pr targets $base"; exit 1; }
+          if [[ "$head" != "$HEAD_SHA" ]]; then
+            echo "PR #$pr head moved ($HEAD_SHA -> $head); the ci run for the new head will merge it"; exit 0
+          fi
+
+          # Explicit merge as the app: skips only the approval rule (app bypass, PR-only).
+          # --match-head-commit refuses the merge if the branch changed after ci verified it.
+          gh pr merge "$pr" -R "$REPO" --squash --match-head-commit "$HEAD_SHA"
+          echo "Merged PR #$pr ($HEAD_BRANCH @ $HEAD_SHA) as ${SLUG}[bot]"
