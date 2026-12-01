@@ -48,7 +48,7 @@ jobs:
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ vars.UPDATER_APP_ID }}
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
           private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
@@ -110,17 +110,30 @@ jobs:
           set -euo pipefail
           branch="bump/repo-a-v$NEW"
 
+          # (Re)build the branch unless it already sits on top of the current main.
+          # This heals the race where an older bump PR merged after this branch was cut
+          # (the branch would conflict and auto-merge would wait forever).
+          git fetch -q origin main
+          rebuild=true
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-            echo "Branch $branch already exists; making sure its PR has auto-merge on"
-          else
+            git fetch -q origin "$branch"
+            if git merge-base --is-ancestor origin/main "origin/$branch"; then
+              echo "Branch $branch exists and is up to date with main; reusing it"
+              rebuild=false
+            else
+              echo "Branch $branch is behind main; rebuilding it from main"
+            fi
+          fi
+          if [[ "$rebuild" == true ]]; then
+            base="$(git show origin/main:"$VERSION_FILE" | tr -d '[:space:]')"
             bot_id="$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)"
             git config user.name "${SLUG}[bot]"
             git config user.email "${bot_id}+${SLUG}[bot]@users.noreply.github.com"
-            git switch -c "$branch"
+            git switch -C "$branch" origin/main
             echo "$NEW" > "$VERSION_FILE"
             git add "$VERSION_FILE"
-            git commit -m "chore: bump repo-a $CURRENT -> $NEW"
-            git push origin "$branch"
+            git commit -m "chore: bump repo-a $base -> $NEW"
+            git push --force origin "$branch" # only the updater app may push bump/** (ruleset)
           fi
 
           pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
