@@ -1,8 +1,10 @@
 name: ci
 
-# Required check "validate" (pinned to the GitHub Actions app in the ruleset).
-# It passes ONLY for bump PRs authored by the updater app that match a real, verified A release,
-# so nobody else can ever produce a mergeable PR into main.
+# Two required checks on every PR into main (ruleset "main-checks", no bypass for anyone):
+#   lint  - stands in for the repo's regular CI
+#   guard - lets regular PRs through, but only the updater app may change the pinned
+#           version file, and its PRs must be a valid, verified bump and nothing else.
+# Human review is a separate ruleset ("main-review"); only the updater app may skip it.
 on:
   pull_request:
     branches: [main]
@@ -12,14 +14,34 @@ permissions:
   pull-requests: read
 
 jobs:
-  validate:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Workflow YAML parses
+        run: |
+          set -euo pipefail
+          for f in .github/workflows/*.yml; do
+            python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$f" && echo "ok $f"
+          done
+      - name: No trailing whitespace in src/
+        run: |
+          set -euo pipefail
+          if [[ -d src ]] && grep -rnE '[[:space:]]+$' src/; then
+            echo "::error::trailing whitespace"; exit 1
+          fi
+          echo ok
+
+  guard:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Validate bump PR
+      - name: Guard the automation path
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -34,15 +56,26 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
-
           [[ -n "$UPDATER_SLUG" ]] || fail "repo variable UPDATER_APP_SLUG is not set"
-          [[ "$AUTHOR" == "${UPDATER_SLUG}[bot]" ]] || fail "PR author '$AUTHOR' is not ${UPDATER_SLUG}[bot]; only the updater app may change main"
-          [[ "$HEAD_REPO" == "$REPO" ]] || fail "PRs from forks are not accepted"
-          [[ "$HEAD_REF" =~ ^bump/repo-a-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || fail "branch '$HEAD_REF' is not bump/repo-a-vX.Y.Z"
-          branch_version="${BASH_REMATCH[1]}"
+          bot="${UPDATER_SLUG}[bot]"
 
           files="$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')"
-          [[ "$files" == "$VERSION_FILE" ]] || fail "PR must change only $VERSION_FILE, got: $(echo "$files" | tr '\n' ' ')"
+          touches_version=false
+          grep -qxF "$VERSION_FILE" <<<"$files" && touches_version=true
+
+          if [[ "$AUTHOR" != "$bot" ]]; then
+            # Regular PR: allowed, as long as it stays off the automation's path.
+            [[ "$touches_version" == false ]] || fail "only $bot may change $VERSION_FILE"
+            [[ "$HEAD_REF" != bump/* ]] || fail "bump/* branches are reserved for $bot"
+            echo "Regular PR by $AUTHOR: guard OK - the normal review rules apply"
+            exit 0
+          fi
+
+          # Updater app PR: must be a valid, verified version bump and nothing else.
+          [[ "$HEAD_REPO" == "$REPO" ]] || fail "bot PR must come from this repo"
+          [[ "$HEAD_REF" =~ ^bump/repo-a-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || fail "branch '$HEAD_REF' is not bump/repo-a-vX.Y.Z"
+          branch_version="${BASH_REMATCH[1]}"
+          [[ "$files" == "$VERSION_FILE" ]] || fail "bot PR may change only $VERSION_FILE, got: $(echo "$files" | tr '\n' ' ')"
 
           new="$(tr -d '[:space:]' < "$VERSION_FILE")"
           [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$new' is not semver"
@@ -59,4 +92,4 @@ jobs:
           inside="$(tar -xzOf "$work/repo-a-$new.tar.gz" VERSION | tr -d '[:space:]')"
           [[ "$inside" == "$new" ]] || fail "tarball VERSION '$inside' != $new"
 
-          echo "OK: $old -> $new, authored by $AUTHOR, verified against $SOURCE_REPO release v$new"
+          echo "Bot bump OK: $old -> $new, verified against $SOURCE_REPO release v$new"

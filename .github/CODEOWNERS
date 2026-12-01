@@ -1,0 +1,4 @@
+# The automation and the pinned version need the platform owners' review.
+# In a real enterprise org, use a team here, e.g. @your-org/platform.
+/.github/                 @eliasramos610
+/upstream/repo-a.version  @eliasramos610
