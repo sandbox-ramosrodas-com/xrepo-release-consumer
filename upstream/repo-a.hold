@@ -1,6 +1,6 @@
 # Written by a manual rollback. While this file exists the bot does NOT bump repo-a.
 # Delete it through a reviewed PR to resume automatic bumps.
-held_version=2.5.0
+held_version=9.9.9
 previous_version=3.0.0
 requested_by=eliasramos610
 reason=3.0.0 regression test
