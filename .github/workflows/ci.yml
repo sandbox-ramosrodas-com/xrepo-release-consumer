@@ -1,0 +1,62 @@
+name: ci
+
+# Required check "validate" (pinned to the GitHub Actions app in the ruleset).
+# It passes ONLY for bump PRs authored by the updater app that match a real, verified A release,
+# so nobody else can ever produce a mergeable PR into main.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate bump PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          UPDATER_SLUG: ${{ vars.UPDATER_APP_SLUG }}
+          SOURCE_REPO: sandbox-ramosrodas-com/xrepo-release-source
+          VERSION_FILE: upstream/repo-a.version
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          [[ -n "$UPDATER_SLUG" ]] || fail "repo variable UPDATER_APP_SLUG is not set"
+          [[ "$AUTHOR" == "${UPDATER_SLUG}[bot]" ]] || fail "PR author '$AUTHOR' is not ${UPDATER_SLUG}[bot]; only the updater app may change main"
+          [[ "$HEAD_REPO" == "$REPO" ]] || fail "PRs from forks are not accepted"
+          [[ "$HEAD_REF" =~ ^bump/repo-a-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || fail "branch '$HEAD_REF' is not bump/repo-a-vX.Y.Z"
+          branch_version="${BASH_REMATCH[1]}"
+
+          files="$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')"
+          [[ "$files" == "$VERSION_FILE" ]] || fail "PR must change only $VERSION_FILE, got: $(echo "$files" | tr '\n' ' ')"
+
+          new="$(tr -d '[:space:]' < "$VERSION_FILE")"
+          [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$new' is not semver"
+          [[ "$new" == "$branch_version" ]] || fail "file says $new but branch says $branch_version"
+
+          old="$(gh api "repos/$REPO/contents/$VERSION_FILE?ref=$BASE_REF" --jq .content | base64 -d | tr -d '[:space:]')"
+          highest="$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n1)"
+          [[ "$new" != "$old" && "$highest" == "$new" ]] || fail "$new is not newer than $old on $BASE_REF"
+
+          work="$(mktemp -d)"
+          gh release download "v$new" -R "$SOURCE_REPO" -D "$work" \
+            -p "repo-a-$new.tar.gz" -p "repo-a-$new.tar.gz.sha256" || fail "release v$new not found in $SOURCE_REPO"
+          (cd "$work" && sha256sum -c "repo-a-$new.tar.gz.sha256") || fail "checksum mismatch"
+          inside="$(tar -xzOf "$work/repo-a-$new.tar.gz" VERSION | tr -d '[:space:]')"
+          [[ "$inside" == "$new" ]] || fail "tarball VERSION '$inside' != $new"
+
+          echo "OK: $old -> $new, authored by $AUTHOR, verified against $SOURCE_REPO release v$new"

@@ -1,0 +1,142 @@
+name: bump-from-a
+
+# Woken up by repo A (workflow_dispatch via the SENDER app) or by the hourly fallback cron.
+# The dispatch is only a signal: this workflow always re-reads A's latest release itself.
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: "URL of the repo A run that sent the signal (informational only)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-from-a
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: sandbox-ramosrodas-com/xrepo-release-source
+  VERSION_FILE: upstream/repo-a.version
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log signal origin
+        env:
+          SOURCE_RUN: ${{ inputs.source_run }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SOURCE_RUN:-}" ]]; then
+            if [[ "$SOURCE_RUN" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+$ ]]; then
+              echo "Triggered by $EVENT from $SOURCE_RUN"
+            else
+              echo "::warning::ignoring malformed source_run input"
+            fi
+          else
+            echo "Triggered by $EVENT"
+          fi
+
+      # Token exchange for the UPDATER app: only this repo, only contents + pull_requests.
+      - name: Mint updater token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.UPDATER_APP_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - name: Resolve and verify A's latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }} # repo A is public; read-only is enough
+        run: |
+          set -euo pipefail
+          tag="$(gh release view -R "$SOURCE_REPO" --json tagName -q .tagName)"
+          if ! [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::unexpected latest tag '$tag'"; exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          work="$(mktemp -d)"
+          gh release download "$tag" -R "$SOURCE_REPO" -D "$work" \
+            -p "repo-a-$version.tar.gz" -p "repo-a-$version.tar.gz.sha256"
+          (cd "$work" && sha256sum -c "repo-a-$version.tar.gz.sha256")
+          inside="$(tar -xzOf "$work/repo-a-$version.tar.gz" VERSION | tr -d '[:space:]')"
+          if [[ "$inside" != "$version" ]]; then
+            echo "::error::tarball VERSION '$inside' != tag version '$version'"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Latest A release: $version (checksum verified)"
+
+      - name: Compare with current pin
+        id: cmp
+        env:
+          NEW: ${{ steps.latest.outputs.version }}
+        run: |
+          set -euo pipefail
+          current="$(tr -d '[:space:]' < "$VERSION_FILE")"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          highest="$(printf '%s\n%s\n' "$current" "$NEW" | sort -V | tail -n1)"
+          if [[ "$NEW" == "$current" || "$highest" != "$NEW" ]]; then
+            echo "Already up to date ($current >= $NEW)"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Bump needed: $current -> $NEW"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open bump PR with auto-merge
+        if: steps.cmp.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          NEW: ${{ steps.latest.outputs.version }}
+          CURRENT: ${{ steps.cmp.outputs.current }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          branch="bump/repo-a-v$NEW"
+
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "Branch $branch already exists; making sure its PR has auto-merge on"
+          else
+            bot_id="$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)"
+            git config user.name "${SLUG}[bot]"
+            git config user.email "${bot_id}+${SLUG}[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            echo "$NEW" > "$VERSION_FILE"
+            git add "$VERSION_FILE"
+            git commit -m "chore: bump repo-a $CURRENT -> $NEW"
+            git push origin "$branch"
+          fi
+
+          pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
+          if [[ -z "$pr" ]]; then
+            gh pr create -R "$REPO" --base main --head "$branch" \
+              --title "chore: bump repo-a to $NEW" \
+              --body "Automated bump of \`$VERSION_FILE\` from \`$CURRENT\` to \`$NEW\` (release https://github.com/$SOURCE_REPO/releases/tag/v$NEW). Merges automatically once \`validate\` passes."
+            pr="$(gh pr list -R "$REPO" --head "$branch" --state open --json number -q '.[0].number')"
+          fi
+
+          # Close superseded bump PRs (older versions).
+          gh pr list -R "$REPO" --state open --json number,headRefName \
+            -q ".[] | select(.headRefName | startswith(\"bump/repo-a-v\")) | select(.headRefName != \"$branch\") | .number" |
+          while read -r old; do
+            gh pr close "$old" -R "$REPO" --delete-branch --comment "Superseded by #$pr ($NEW)."
+          done
+
+          gh pr merge "$pr" -R "$REPO" --auto --squash
+          echo "PR #$pr: auto-merge enabled; GitHub merges it when 'validate' passes."
