@@ -11,15 +11,23 @@ on:
   workflow_dispatch:
     inputs:
       source_run:
-        description: "URL of the repo A run that sent the signal (informational only)"
+        description: >-
+          Repo A run that sent the signal (informational). Filled in automatically by repo A, e.g.
+          https://github.com/sandbox-ramosrodas-com/xrepo-release-source/actions/runs/46712705566 .
+          For a manual run keep the default.
         required: false
-        default: ""
+        default: "https://github.com/sandbox-ramosrodas-com/xrepo-release-source/actions"
       rollback_to:
-        description: "ROLLBACK ONLY: older repo A release to pin (X.Y.Z). Leave empty for the normal bump."
+        description: >-
+          ROLLBACK ONLY - leave EMPTY for the normal bump. Older repo A version to pin, format X.Y.Z
+          without "v", e.g. 2.5.0. Must be an existing release:
+          https://github.com/sandbox-ramosrodas-com/xrepo-release-source/releases
         required: false
         default: ""
       rollback_reason:
-        description: "ROLLBACK ONLY: short reason (letters, digits, spaces and . , : _ ( ) -)"
+        description: >-
+          ROLLBACK ONLY - short reason, e.g. "3.0.0 breaks checkout (issue 12)".
+          Letters, digits, spaces and . , : _ ( ) - only, max 200 characters.
         required: false
         default: ""
   schedule:
@@ -64,7 +72,9 @@ jobs:
           fi
           echo "mode=bump" >> "$GITHUB_OUTPUT"
           if [[ -n "${SOURCE_RUN:-}" ]]; then
-            if [[ "$SOURCE_RUN" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+$ ]]; then
+            if [[ "$SOURCE_RUN" == "https://github.com/$SOURCE_REPO/actions" ]]; then
+              echo "Triggered by $EVENT (manual run, default source_run)"
+            elif [[ "$SOURCE_RUN" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+$ ]]; then
               echo "Triggered by $EVENT from $SOURCE_RUN"
             else
               echo "::warning::ignoring malformed source_run input"
