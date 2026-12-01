@@ -62,7 +62,9 @@ jobs:
             echo "PR #$pr head moved ($HEAD_SHA -> $head); the ci run for the new head will merge it"; exit 0
           fi
 
-          # Explicit merge as the app: skips only the approval rule (app bypass, PR-only).
-          # --match-head-commit refuses the merge if the branch changed after ci verified it.
-          gh pr merge "$pr" -R "$REPO" --squash --match-head-commit "$HEAD_SHA"
+          # Explicit merge as the app through the REST API: GitHub skips only the approval rule
+          # (app bypass, PR-only) and still enforces "main-checks" server-side. `sha` makes the
+          # merge fail if the branch changed after ci verified it. (`gh pr merge` refuses BLOCKED
+          # PRs client-side unless given --admin, so the API is called directly instead.)
+          gh api -X PUT "repos/$REPO/pulls/$pr/merge" -f merge_method=squash -f sha="$HEAD_SHA" --jq .message
           echo "Merged PR #$pr ($HEAD_BRANCH @ $HEAD_SHA) as ${SLUG}[bot]"
