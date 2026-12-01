@@ -16,3 +16,5 @@ Rulesets: `main-checks` (no bypass), `main-review` (updater app may skip approva
 `bump-branches` (only the app may create or update `bump/**`). `CODEOWNERS` covers `.github/` and the version file.
 
 Needs: repo variables `UPDATER_APP_ID`, `UPDATER_APP_SLUG`, `UPDATER_APP_CLIENT_ID`, and the secret `UPDATER_APP_PRIVATE_KEY`.
+
+Full documentation, including every tested scenario: [docs/](docs/README.md).
