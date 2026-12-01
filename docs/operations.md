@@ -26,6 +26,19 @@ gh run watch -R $A                     # release.yml
 gh pr list -R $B --state all -L 3      # the bot PR, merged by bot-merge once checks pass
 ```
 
+## Roll back to an older version
+```bash
+gh workflow run bump-from-a.yml -R $B -f rollback_to=2.5.0 -f "rollback_reason=3.0.0 regression"
+```
+Browser: Actions → **bump-from-a** → Run workflow → `rollback_to`. The version must be an existing A release, older than the current pin.
+1. The bot opens `rollback/repo-a-vX.Y.Z` (version file + `upstream/repo-a.hold`).
+2. **A person approves and merges it.** It's authored by the bot, so the code owner can approve. Don't use `merge-own-pr.sh`, because that skips the approval.
+3. Automatic bumps are now **paused**. `bump-from-a` logs "On hold (held_version=…)".
+
+**Resume:** open a normal PR that **deletes** `upstream/repo-a.hold` and get it reviewed (code owners). Then run
+`gh workflow run bump-from-a.yml -R $B` (or wait for :17). It bumps to A's latest release.
+Don't hand-edit `upstream/repo-a.version` or the hold file: `guard` refuses both.
+
 ## Merge your own PR (solo sandbox)
 GitHub never lets authors approve their own PRs. With only one org member, use:
 ```bash
