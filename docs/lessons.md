@@ -40,5 +40,10 @@ at the released version (or content), like the `compat.txt` major-version test.
 On GitHub Free, rulesets and required checks work only for **public** repos. On Enterprise, the same setup works for private
 repos. Rulesets can also be defined at the **org level** for many repos, and `CODEOWNERS` can use teams.
 
-## 11. Work from scratch clones for automation
+## 11. Rollbacks: keep "only the bot writes the pin", add a person's approval and a hold
+Letting people edit the pin would weaken the main guarantee. Instead, a person *requests* a rollback (`rollback_to`), the
+bot performs it with the same release verification, and a person *approves* it. Without a **hold**, the
+next bump would immediately undo the rollback. Deleting the hold is the explicit, reviewed "resume".
+
+## 12. Work from scratch clones for automation
 A working copy may be on someone's feature branch. Deploy scripts should clone fresh rather than reuse it.

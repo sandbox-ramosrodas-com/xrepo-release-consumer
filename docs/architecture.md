@@ -6,8 +6,9 @@
 | A | `VERSION` | The version to release (`X.Y.Z`) |
 | A | `.github/workflows/release.yml` | On a push to `main` that changes `VERSION`: validate it, build `repo-a-<v>.tar.gz` + `.sha256`, publish release `v<v>`, then signal B |
 | B | `upstream/repo-a.version` | The pinned version of A. **Only the updater app may change it** |
+| B | `upstream/repo-a.hold` | Exists only after a manual rollback. Pauses automatic bumps. People may only **delete** it (reviewed) to resume |
 | B | `src/` | Regular team content (`app.txt`, `compat.txt`) |
-| B | `.github/workflows/bump-from-a.yml` | Opens the bump PR as the updater app |
+| B | `.github/workflows/bump-from-a.yml` | Opens the bump PR as the updater app. With `rollback_to=X.Y.Z` (manual dispatch by a person) it opens a rollback PR instead |
 | B | `.github/workflows/ci.yml` | Required checks `guard` and `lint` |
 | B | `.github/workflows/bot-merge.yml` | Merges a bump PR as the updater app once `ci` passes |
 | B | `.github/CODEOWNERS` | `.github/` and the version file need the owners' review |
@@ -43,13 +44,14 @@ inject a version.
 |---|---|---|
 | `main-checks` | Required checks `guard` + `lint` (pinned to the GitHub Actions app, id 15368, so a fake status from another token doesn't count). No force-push, no deletion | **Nobody**, not admins and not the app |
 | `main-review` | PR required, 1 approval, code-owner review, squash only | **Only the updater app**, and only when merging a PR (`bypass_mode: pull_request`, never a direct push) |
-| `bump-branches` (`refs/heads/bump/**`) | Restrict creation and update | Only the updater app |
+| `bump-branches` (`refs/heads/bump/**`, `refs/heads/rollback/**`) | Restrict creation and update | Only the updater app |
 
 ### `guard` (required)
 | PR author | Rule |
 |---|---|
-| Anyone except the updater bot | Passes, **unless** the PR touches `upstream/repo-a.version` or uses a `bump/*` branch |
-| Updater bot | Must be a verified bump: same-repo branch `bump/repo-a-vX.Y.Z`, changes **only** the version file, newer than `main`, and release `vX.Y.Z` exists in A with a valid checksum and matching `VERSION` |
+| Anyone except the updater bot | Passes, **unless** the PR touches `upstream/repo-a.version`, changes the hold file in any way other than **deleting** it, or uses a `bump/*` or `rollback/*` branch |
+| Updater bot, `bump/repo-a-vX.Y.Z` | Changes **only** the version file, newer than `main`, **no hold** on `main`, and release `vX.Y.Z` exists in A with a valid checksum and matching `VERSION` |
+| Updater bot, `rollback/repo-a-vX.Y.Z` | Changes exactly the version file + the hold file, **older** than `main`, hold contains `held_version=X.Y.Z`, and the same release verification |
 
 ### `lint` (required), standing in for the regular CI
 - Workflow YAML parses.
@@ -63,6 +65,7 @@ inject a version.
 | Anyone hand-editing the pinned version | `guard` fails, so it can't merge (`--admin` is refused too) |
 | Updater app, valid bump | Checks pass, then `bot-merge` merges it with **0 reviews** |
 | Updater app, bump that breaks a check | Stays open. Nobody can merge it until the check passes |
+| A person requests a rollback (`rollback_to`) | The bot opens a rollback PR. **A person must approve it** (`bot-merge` never merges rollbacks). After merge, bumps pause until the hold is deleted |
 | Org owner | Can still change or disable rulesets. That's GitHub's limit, and it shows up in the audit log |
 
 ## Why `bot-merge.yml` and not GitHub auto-merge
