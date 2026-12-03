@@ -1,0 +1,62 @@
+name: auto-merge-schema-prs
+
+# TEST HARNESS (schema auto-merge sandbox test, documentation/03-schema-auto-merge-test-plan.md).
+# Enables GitHub auto-merge with the job's GITHUB_TOKEN on schema-only PRs, and disables it
+# when a PR stops qualifying. No App, no token exchange.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled, edited]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Decide and apply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          REQUIRE_OPTIN: ${{ vars.SCHEMA_AUTOMERGE_OPTIN || 'false' }} # "true" for T9: only PRs labeled 'automerge'
+        run: |
+          set -euo pipefail
+          reasons=()
+          [ "$DRAFT" = "false" ] || reasons+=("draft")
+          [ "$BASE" = "main" ] || reasons+=("base is not main")
+          case ",$LABELS," in
+            *,do-not-merge-yet,*|*,hold,*) reasons+=("hold label") ;;
+          esac
+          if [ "$REQUIRE_OPTIN" = "true" ]; then
+            case ",$LABELS," in *,automerge,*) ;; *) reasons+=("no automerge label") ;; esac
+          fi
+          if printf '%s' "$TITLE" | grep -Eq '^[a-z]+(\([^)]*\))?!:'; then
+            reasons+=("breaking change marker in the title")
+          fi
+          files="$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')"
+          [ -n "$files" ] || reasons+=("no changed files")
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              src/eventbus_schemas/onyx/*) ;;
+              *) reasons+=("non-schema file: $f") ;;
+            esac
+          done <<< "$files"
+          if [ "${#reasons[@]}" -eq 0 ]; then
+            echo "Schema-only PR: enabling auto-merge (rebase)"
+            gh pr merge "$PR" --repo "$REPO" --auto --rebase
+          else
+            printf 'Not eligible: %s\n' "${reasons[@]}"
+            gh pr merge "$PR" --repo "$REPO" --disable-auto || true
+          fi

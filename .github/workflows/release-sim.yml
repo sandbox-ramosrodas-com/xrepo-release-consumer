@@ -1,0 +1,17 @@
+name: release-sim
+
+# TEST HARNESS: stands in for release-please. It only records that a push to main started it,
+# which answers Q2 (does a merge made by auto-merge start push workflows?).
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "push event on main, sha=${GITHUB_SHA}, actor=${GITHUB_ACTOR}, triggering_actor=${GITHUB_TRIGGERING_ACTOR}" | tee -a "$GITHUB_STEP_SUMMARY"
