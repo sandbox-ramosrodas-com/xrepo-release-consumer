@@ -1,0 +1,2 @@
+class DemoEvent:
+    name: str

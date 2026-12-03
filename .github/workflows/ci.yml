@@ -26,6 +26,10 @@ jobs:
           for f in .github/workflows/*.yml; do
             python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$f" && echo "ok $f"
           done
+      - name: No FAIL marker file (schema auto-merge test T12)
+        run: |
+          if [[ -f FAIL ]]; then echo "::error::forced failure (FAIL file present)"; exit 1; fi
+          echo ok
       - name: No trailing whitespace in src/
         run: |
           set -euo pipefail
@@ -63,6 +67,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           UPDATER_SLUG: ${{ vars.UPDATER_APP_SLUG }}
+          SCHEMA_TEST: ${{ vars.SCHEMA_TEST }}
           SOURCE_REPO: sandbox-ramosrodas-com/xrepo-release-source
           VERSION_FILE: upstream/repo-a.version
           HOLD_FILE: upstream/repo-a.hold
@@ -79,13 +84,19 @@ jobs:
           base_has_hold=false
           gh api "repos/$REPO/contents/$HOLD_FILE?ref=$BASE_REF" >/dev/null 2>&1 && base_has_hold=true
 
-          if [[ "$AUTHOR" != "$bot" ]]; then
+          # Schema auto-merge sandbox test (only while vars.SCHEMA_TEST == on): bot PRs on test/*
+          # stand in for a person's PRs, so they get exactly the regular-PR rules below.
+          is_test_pr=false
+          [[ "$AUTHOR" == "$bot" && "$SCHEMA_TEST" == on && "$HEAD_REF" == test/* && "$HEAD_REPO" == "$REPO" ]] && is_test_pr=true
+
+          if [[ "$AUTHOR" != "$bot" || "$is_test_pr" == true ]]; then
             # Regular PR: allowed, as long as it stays off the automation's path.
             [[ -z "$(change_of "$VERSION_FILE")" ]] || fail "only $bot may change $VERSION_FILE (for a rollback, run bump-from-a with rollback_to)"
             hold_change="$(change_of "$HOLD_FILE")"
             [[ -z "$hold_change" || "$hold_change" == removed ]] || fail "people may only DELETE $HOLD_FILE (to resume bumps); it is written by rollbacks"
             [[ "$HEAD_REF" != bump/* && "$HEAD_REF" != rollback/* ]] || fail "bump/* and rollback/* branches are reserved for $bot"
             [[ "$hold_change" == removed ]] && echo "Removes the hold: automatic bumps resume after merge (needs code-owner review)"
+            [[ "$is_test_pr" == true ]] && echo "Schema test PR by $AUTHOR on $HEAD_REF (SCHEMA_TEST=on): regular-PR rules"
             echo "Regular PR by $AUTHOR: guard OK - the normal review rules apply"
             exit 0
           fi

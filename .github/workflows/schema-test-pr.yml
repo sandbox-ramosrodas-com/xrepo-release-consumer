@@ -1,0 +1,132 @@
+name: schema-test-pr
+
+# TEST HARNESS: opens/updates test PRs AS THE UPDATER APP, so a human (the only org member)
+# can approve them. Only works while the repo variable SCHEMA_TEST is "on".
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "open | push | enable-auto-app"
+        type: choice
+        options: [open, push, enable-auto-app]
+        default: open
+      branch:
+        description: "test/<name>"
+        required: true
+      title:
+        description: "PR title (action=open)"
+        default: "feat(demo): add field"
+      touch:
+        description: "Comma-separated paths to append a line to (created if missing)"
+        default: "src/eventbus_schemas/onyx/demo/events.py"
+      remove:
+        description: "Comma-separated paths to delete"
+        default: ""
+      labels:
+        description: "Comma-separated labels (action=open)"
+        default: ""
+      draft:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: schema-test-pr-${{ inputs.branch }}
+
+jobs:
+  run:
+    if: vars.SCHEMA_TEST == 'on'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          BRANCH: ${{ inputs.branch }}
+          TOUCH: ${{ inputs.touch }}
+          REMOVE: ${{ inputs.remove }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^test/[A-Za-z0-9._-]+$ ]] || { echo "::error::branch must be test/<name>"; exit 1; }
+          IFS=, read -ra paths <<<"$TOUCH,$REMOVE"
+          for p in "${paths[@]}"; do
+            p="${p// /}"; [[ -z "$p" ]] && continue
+            [[ "$p" =~ ^[A-Za-z0-9._/-]+$ && "$p" != *..* && "$p" != /* && "$p" != .github/* ]] \
+              || { echo "::error::bad path: $p"; exit 1; }
+          done
+
+      - name: Mint updater token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - name: Apply
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ inputs.action }}
+          BRANCH: ${{ inputs.branch }}
+          TITLE: ${{ inputs.title }}
+          TOUCH: ${{ inputs.touch }}
+          REMOVE: ${{ inputs.remove }}
+          LABELS: ${{ inputs.labels }}
+          DRAFT: ${{ inputs.draft }}
+          SLUG: ${{ vars.UPDATER_APP_SLUG }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          pr="$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+
+          if [[ "$ACTION" == enable-auto-app ]]; then
+            [[ -n "$pr" ]] || { echo "::error::no open PR for $BRANCH"; exit 1; }
+            gh pr merge "$pr" -R "$REPO" --auto --rebase
+            echo "Auto-merge enabled on #$pr by the updater APP token" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "$ACTION" == open ]]; then
+            [[ -z "$pr" ]] || { echo "::error::#$pr is already open for $BRANCH (use action=push)"; exit 1; }
+            git switch -C "$BRANCH" origin/main
+          else
+            [[ -n "$pr" ]] || { echo "::error::no open PR for $BRANCH"; exit 1; }
+            git switch -C "$BRANCH" "origin/$BRANCH"
+          fi
+
+          IFS=, read -ra add <<<"$TOUCH"
+          for p in "${add[@]}"; do
+            p="${p// /}"; [[ -z "$p" ]] && continue
+            mkdir -p "$(dirname "$p")"
+            echo "# change $(date -u +%FT%TZ) run ${GITHUB_RUN_ID}" >> "$p"
+          done
+          IFS=, read -ra del <<<"$REMOVE"
+          for p in "${del[@]}"; do
+            p="${p// /}"; [[ -z "$p" ]] && continue
+            git rm -q "$p"
+          done
+
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${SLUG}[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "test: ${ACTION} on ${BRANCH}" -m "Run: $RUN_URL"
+          git push -q origin "HEAD:refs/heads/$BRANCH"
+
+          if [[ "$ACTION" == open ]]; then
+            args=(-R "$REPO" --base main --head "$BRANCH" --title "$TITLE"
+                  --body "Schema auto-merge sandbox test. Opened by schema-test-pr: $RUN_URL")
+            [[ "$DRAFT" == true ]] && args+=(--draft)
+            [[ -n "$LABELS" ]] && args+=(--label "$LABELS")
+            url="$(gh pr create "${args[@]}")"
+            echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Pushed a commit to #$pr" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
